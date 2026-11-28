@@ -25,15 +25,77 @@
     return s.visibility !== "hidden" && s.display !== "none" && s.opacity !== "0";
   };
 
-  const isPassword = (el) => el instanceof HTMLInputElement && el.type === "password";
+  // Fields inside web components (shadow DOM), closed ones included:
+  // content scripts may look inside them.
+  const shadowOf = (el) => chrome.dom?.openOrClosedShadowRoot?.(el) ?? el.openOrClosedShadowRoot ?? el.shadowRoot;
 
-  const scope = (el) => el.form ?? document;
+  /// The web component `n` is inside, if any.
+  const hostOf = (n) => (n.getRootNode() instanceof ShadowRoot ? n.getRootNode().host : null);
 
-  const inputsIn = (root) => [...root.querySelectorAll("input")].filter(visible);
+  /// `root.querySelectorAll(selector)`, inside web components too (not our
+  /// own).
+  function deepAll(root, selector) {
+    const found = [...root.querySelectorAll(selector)];
+    for (const el of root.querySelectorAll("*")) {
+      const shadow = el !== host && shadowOf(el);
+      if (shadow) found.push(...deepAll(shadow, selector));
+    }
+    return found;
+  }
+
+  /// `el` and the web components it's inside, innermost first.
+  function hostsOf(el) {
+    const chain = [];
+    for (let n = el; n; n = hostOf(n)) chain.push(n);
+    return chain;
+  }
+
+  /// The focused element, inside web components too.
+  function deepActive() {
+    let a = document.activeElement;
+    while (a && shadowOf(a)?.activeElement) a = shadowOf(a).activeElement;
+    return a;
+  }
+
+  /// The element an event happened on, inside web components too.
+  function eventTarget(e) {
+    const t = e.composedPath()[0] ?? e.target;
+    return t instanceof Element && shadowOf(t)?.activeElement ? deepActive() : t;
+  }
+
+  /// Password fields the user switched to "show password" turn into text
+  /// fields: remember the ones seen as password fields.
+  const seenAsPassword = new WeakSet();
+  const PASSWORDISH = /pass(word|wd)|\bpwd|passwort|kennwort|mot.?de.?passe|contrase/i;
+
+  function isPassword(el) {
+    if (!(el instanceof HTMLInputElement)) return false;
+    if (el.type === "password") {
+      seenAsPassword.add(el);
+      return true;
+    }
+    if (el.type !== "text") return false;
+    if (seenAsPassword.has(el) || /current-password|new-password/.test(el.autocomplete)) return true;
+    const names = `${el.name} ${el.id}`;
+    return PASSWORDISH.test(names) && !/hint|reset|forgot|question/i.test(names);
+  }
+
+  /// The form around `el` (outside its web components too), or the page.
+  function scope(el) {
+    if (el.form) return el.form;
+    for (let n = el; n; n = hostOf(n)) {
+      const form = n.closest?.("form");
+      if (form) return form;
+    }
+    return document;
+  }
+
+  const inputsIn = (root) => deepAll(root, "input").filter(visible);
 
   const isUsername = (el) =>
     el instanceof HTMLInputElement &&
     TEXTUAL.has(el.type) &&
+    !isPassword(el) &&
     (/username|email/.test(el.autocomplete) || el.type === "email" || USERISH.test(attrs(el)));
 
   /// A field VaultRust can help with: a password, or a username next to
@@ -59,7 +121,7 @@
 
   const FORM_TAGS = "input, select, textarea";
   const fieldsIn = (root) =>
-    [...root.querySelectorAll(FORM_TAGS)].filter(
+    deepAll(root, FORM_TAGS).filter(
       (el) => visible(el) && !(el instanceof HTMLInputElement && !TEXTUAL.has(el.type) && el.type !== "number"),
     );
 
@@ -137,10 +199,19 @@
 
   function set(el, value) {
     el.focus();
+    // Some sites only take what was typed: the key events typing sends.
+    const key = (type) =>
+      el.dispatchEvent(new KeyboardEvent(type, { bubbles: true, composed: true, cancelable: true, key: "Unidentified" }));
+    key("keydown");
     // Through the prototype's setter, so frameworks (React…) notice.
     const proto = PROTOS.find((p) => p.isPrototypeOf(el)) ?? HTMLInputElement.prototype;
     Object.getOwnPropertyDescriptor(proto, "value").set.call(el, value);
-    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(
+      el instanceof HTMLSelectElement
+        ? new Event("input", { bubbles: true, composed: true })
+        : new InputEvent("input", { bubbles: true, composed: true, inputType: "insertReplacementText", data: value }),
+    );
+    key("keyup");
     el.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
@@ -188,7 +259,7 @@
   /// The fields to fill: those around the field the menu was opened from,
   /// or (from the toolbar popup) around the first field of the right kind.
   function formFields(kind) {
-    if (lastField && document.contains(lastField) && formKind(lastField) === kind) return fieldsIn(scope(lastField));
+    if (lastField?.isConnected && formKind(lastField) === kind) return fieldsIn(scope(lastField));
     const first = fieldsIn(document).find((el) => formKind(el) === kind);
     return first ? fieldsIn(scope(first)) : [];
   }
@@ -251,17 +322,25 @@
   /// The username field that belongs with `pw`: the last text field before
   /// it, preferably in the same form.
   function usernameFor(pw, fields) {
+    // Fields in different web components are compared by where their
+    // outermost components are on the page.
+    const outer = (el) => hostsOf(el).at(-1);
     const before = fields.filter(
-      (el) => TEXTUAL.has(el.type) && pw.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_PRECEDING,
+      (el) =>
+        TEXTUAL.has(el.type) &&
+        !isPassword(el) &&
+        (el.getRootNode() === pw.getRootNode() ? pw : outer(pw)).compareDocumentPosition(
+          el.getRootNode() === pw.getRootNode() ? el : outer(el),
+        ) & Node.DOCUMENT_POSITION_PRECEDING,
     );
-    const sameForm = before.filter((el) => el.form && el.form === pw.form);
+    const sameForm = before.filter((el) => scope(el) !== document && scope(el) === scope(pw));
     return (sameForm.length ? sameForm : before).at(-1);
   }
 
   function fillLogin({ host, username, password, code }) {
     // The page may have moved on to another site since VaultRust checked it.
     if (location.hostname.toLowerCase().replace(/^www\./, "") !== host) return { filled: 0 };
-    const around = lastField && document.contains(lastField) ? scope(lastField) : document;
+    const around = lastField?.isConnected ? scope(lastField) : document;
     let fields = inputsIn(around);
     if (!fields.some((f) => isPassword(f) || isUsername(f))) fields = inputsIn(document);
     const passwords = fields.filter((el) => isPassword(el) && !/new-password/.test(el.autocomplete));
@@ -278,10 +357,17 @@
       return { filled: filled + 1 };
     }
 
-    // A page asking only for the one-time code.
+    // A page asking only for the one-time code: in one field, or a box
+    // per digit.
+    const codeish = (el) => ["text", "tel", "number", ""].includes(el.type) && !isPassword(el);
+    const boxes = fields.filter((el) => codeish(el) && el.maxLength === 1);
+    if (code && boxes.length >= 4 && boxes.length === code.length) {
+      boxes.forEach((el, i) => set(el, code[i]));
+      return { filled: boxes.length };
+    }
     const otp = fields.find(
       (el) =>
-        ["text", "tel", "number", ""].includes(el.type) &&
+        codeish(el) &&
         (/one-time-code/.test(el.autocomplete) ||
           /\b(otp|totp|2fa|mfa|one.?time|verification.?code|auth.?code)\b/i.test(attrs(el))),
     );
@@ -393,7 +479,7 @@
   }
 
   function reposition() {
-    if (!lastField || !document.contains(lastField) || !visible(lastField)) {
+    if (!lastField?.isConnected || !visible(lastField)) {
       hideIcon();
       closeMenu();
       return;
@@ -405,14 +491,14 @@
   document.addEventListener(
     "focusin",
     async (e) => {
-      const field = e.target;
+      const field = eventTarget(e);
       // Drop-downs (country, expiry month) are filled with the rest.
       const form = isLoginField(field) || field instanceof HTMLSelectElement ? null : formKind(field);
       if (!form && !isLoginField(field)) return;
       if (field !== lastField) closeMenu();
       lastField = field;
       const how = await send({ type: "field", form });
-      if (document.activeElement !== field) return;
+      if (deepActive() !== field) return;
       if (how?.icon) showIcon(field);
       if (how?.open && !menuFrame && dismissed !== field && !field.value) openMenu(field);
     },
@@ -423,10 +509,9 @@
     "focusout",
     () => {
       setTimeout(() => {
-        const active = document.activeElement;
-        if (active === lastField) return;
+        if (deepActive() === lastField) return;
         // The menu frame itself has the focus while it's being used.
-        if (menuFrame && active === host) return;
+        if (menuFrame && document.activeElement === host) return;
         hideIcon();
         closeMenu();
       }, 150);
@@ -437,7 +522,7 @@
   document.addEventListener(
     "keydown",
     (e) => {
-      if (e.target !== lastField) return;
+      if (!lastField || eventTarget(e) !== lastField) return;
       if (e.key === "ArrowDown" && !e.altKey && iconEl) {
         if (!menuFrame) openMenu(lastField);
         setTimeout(() => menuFrame?.focus(), 50);
@@ -453,7 +538,7 @@
   document.addEventListener(
     "mousedown",
     (e) => {
-      if (menuFrame && e.target !== host && e.target !== lastField) {
+      if (menuFrame && e.target !== host && !hostsOf(lastField).includes(e.composedPath()[0])) {
         dismissed = lastField;
         closeMenu();
       }
@@ -473,11 +558,11 @@
   /// The form around `el`, or (pages without forms) the nearest element
   /// around it holding a filled-in login field.
   function around(el) {
-    if (el.form) return el.form;
-    const form = el.closest?.("form");
-    if (form) return form;
-    let c = el.parentElement;
-    while (c && c !== document.documentElement && !filledIn(c)) c = c.parentElement;
+    const form = scope(el);
+    if (form !== document) return form;
+    const parent = (n) => n.parentElement ?? hostOf(n);
+    let c = parent(el);
+    while (c && c !== document.documentElement && !filledIn(c)) c = parent(c);
     return c ?? document;
   }
 
@@ -509,7 +594,7 @@
   document.addEventListener(
     "click",
     (e) => {
-      const button = e.target.closest?.('button, input[type="submit"], input[type="button"], [role="button"]');
+      const button = (e.composedPath()[0] ?? e.target).closest?.('button, input[type="submit"], input[type="button"], [role="button"]');
       if (!button) return;
       const root = around(button);
       if (filledIn(root)) capture(root);
@@ -519,9 +604,8 @@
   document.addEventListener(
     "keydown",
     (e) => {
-      if (e.key === "Enter" && e.target instanceof HTMLInputElement && (isPassword(e.target) || isUsername(e.target))) {
-        capture(around(e.target));
-      }
+      const field = e.key === "Enter" && eventTarget(e);
+      if (field instanceof HTMLInputElement && (isPassword(field) || isUsername(field))) capture(around(field));
     },
     true,
   );
@@ -543,6 +627,34 @@
     bar?.remove();
     bar = null;
   }
+
+  // --- Telling the background worker what this frame can fill -------------
+
+  // Sign-in and payment forms are often in a frame of their own: the
+  // toolbar popup and the fill shortcut fill the frame that has the form.
+  let reported = "";
+
+  function report() {
+    const can = { login: inputsIn(document).some(isLoginField), card: false, identity: false };
+    for (const f of fieldsIn(document)) {
+      if (can.card && can.identity) break;
+      if ((!can.card && cardRole(f)) || (!can.identity && addressRole(f))) {
+        const kind = formKind(f);
+        if (kind) can[kind] = true;
+      }
+    }
+    const now = JSON.stringify(can);
+    if (now === reported) return;
+    reported = now;
+    send({ type: "frame", ...can });
+  }
+
+  let reportTimer = null;
+  new MutationObserver(() => {
+    clearTimeout(reportTimer);
+    reportTimer = setTimeout(report, 800);
+  }).observe(document.documentElement, { childList: true, subtree: true });
+  report();
 
   // --- Messages from the background worker ---------------------------------
 

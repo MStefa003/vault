@@ -128,6 +128,78 @@ async function fillForm(tabId, frameId, url, id) {
   return done?.filled ? null : "no_fields";
 }
 
+// --- Which frame of a tab to fill ---------------------------------------------
+
+// Per tab, what the script in each frame said it can fill ("login", "card",
+// "identity") and when a field in it last had the focus. Kept in session
+// storage, as the worker may stop between a page loading and the popup
+// opening; written one at a time so frames reporting together don't
+// overwrite each other.
+let frameWrites = Promise.resolve();
+
+async function framesOf(tabId) {
+  const key = `frames:${tabId}`;
+  return (await chrome.storage.session.get(key))[key] ?? {};
+}
+
+function noteFrame(tabId, frameId, info) {
+  frameWrites = frameWrites
+    .then(async () => {
+      const all = await framesOf(tabId);
+      await chrome.storage.session.set({ [`frames:${tabId}`]: { ...all, [frameId]: { ...all[frameId], ...info } } });
+    })
+    .catch(() => {});
+  return frameWrites;
+}
+
+function forgetFrames(tabId) {
+  frameWrites = frameWrites.then(() => chrome.storage.session.remove(`frames:${tabId}`)).catch(() => {});
+}
+
+/// The frames of `tab` to try for filling `what` (a list of kinds), best
+/// first: the one last used, then those with such a form (the top frame
+/// first), then the top frame anyway.
+async function framesFor(tab, what) {
+  const all = await framesOf(tab.id);
+  const list = Object.entries(all)
+    .map(([id, f]) => ({ ...f, frameId: Number(id) }))
+    .filter((f) => isWeb(f.url) && what.some((w) => f[w]));
+  list.sort((a, b) => (b.focused ?? 0) - (a.focused ?? 0) || a.frameId - b.frameId);
+  if (!list.some((f) => f.frameId === 0)) list.push({ frameId: 0, url: tab.url });
+  return list;
+}
+
+// When filling fails in every frame, the most useful reason to give.
+const FRAME_ERRORS = { not_found: 1, insecure: 2, no_form: 3, no_fields: 3 };
+
+/// Fill item `id` into whichever frame of `tab` has the form, with
+/// `fillFrame` (`fill` or `fillForm`). Returns null or an error code.
+async function fillTab(tab, what, id, fillFrame) {
+  let worst = null;
+  for (const f of await framesFor(tab, what)) {
+    const error = await fillFrame(tab.id, f.frameId, f.url, id);
+    if (!error) return null;
+    // Locked, not approved…: the same in every frame.
+    if (!FRAME_ERRORS[error]) return error;
+    if (!worst || FRAME_ERRORS[error] > FRAME_ERRORS[worst]) worst = error;
+  }
+  return worst;
+}
+
+const sameSite = (a, b) => a === b || a.endsWith(`.${b}`) || b.endsWith(`.${a}`);
+
+/// Put a generated password into the password fields of the tab's frame
+/// with a login form (frames of the same site only).
+async function fillPasswordTab(tab, password) {
+  const site = hostOf(tab.url);
+  for (const f of await framesFor(tab, ["login"])) {
+    if (f.frameId !== 0 && !sameSite(hostOf(f.url), site)) continue;
+    const done = await toFrame(tab.id, f.frameId, { type: "fillPassword", password });
+    if (done?.filled) return done;
+  }
+  return { filled: 0 };
+}
+
 // --- The toolbar badge: how many logins the current site has ---------------
 
 const counts = new Map();
@@ -156,11 +228,14 @@ async function updateBadge(tabId) {
 chrome.action.setBadgeBackgroundColor({ color: "#237f58" }).catch(() => {});
 chrome.tabs.onActivated.addListener(({ tabId }) => updateBadge(tabId));
 chrome.tabs.onUpdated.addListener((tabId, info) => {
+  // A new page: its frames report again.
+  if (info.status === "loading") forgetFrames(tabId);
   if (info.status === "complete") updateBadge(tabId);
 });
 chrome.tabs.onRemoved.addListener((tabId) => {
   counts.delete(tabId);
   menus.delete(tabId);
+  forgetFrames(tabId);
   chrome.storage.session.remove(`pending:${tabId}`);
 });
 
@@ -290,14 +365,15 @@ async function handle(msg, sender) {
         return ask(msg.request);
       case "fillTab": {
         const tab = await chrome.tabs.get(msg.tabId);
-        return { error: await fill(tab.id, 0, tab.url, msg.id) };
+        return { error: await fillTab(tab, ["login"], msg.id, fill) };
       }
       case "fillFormTab": {
         const tab = await chrome.tabs.get(msg.tabId);
-        return { error: await fillForm(tab.id, 0, tab.url, msg.id) };
+        const what = msg.kind === "card" || msg.kind === "identity" ? [msg.kind] : ["card", "identity"];
+        return { error: await fillTab(tab, what, msg.id, fillForm) };
       }
       case "fillPassword":
-        return (await toFrame(msg.tabId, 0, { type: "fillPassword", password: msg.password })) ?? { filled: 0 };
+        return fillPasswordTab(await chrome.tabs.get(msg.tabId), msg.password);
       case "refresh":
         updateBadge(msg.tabId);
         return {};
@@ -386,6 +462,7 @@ async function handle(msg, sender) {
         // A login, card or address field got focus: show the icon (if
         // VaultRust is set up) and open the menu straight away when there
         // is something to fill in.
+        noteFrame(tabId, sender.frameId, { url: sender.url, [msg.form ?? "login"]: true, focused: Date.now() });
         const icon = lastState === "unlocked" || lastState === "locked" || lastState === "unknown";
         if (msg.form === "card" || msg.form === "identity") {
           return { icon, open: lastState === "unlocked" && (await formCount(msg.form)) > 0 };
@@ -401,6 +478,14 @@ async function handle(msg, sender) {
           url: sender.url,
           newPassword: !!msg.newPassword,
           form: msg.form === "card" || msg.form === "identity" ? msg.form : null,
+        });
+        return {};
+      case "frame":
+        noteFrame(tabId, sender.frameId, {
+          url: sender.url,
+          login: !!msg.login,
+          card: !!msg.card,
+          identity: !!msg.identity,
         });
         return {};
       case "captured":
@@ -431,7 +516,7 @@ chrome.commands.onCommand.addListener(async (command) => {
   if (!tab || !isWeb(tab.url)) return;
   const reply = await ask({ type: "logins", url: tab.url });
   const first = reply.logins?.[0];
-  if (first && !(await fill(tab.id, 0, tab.url, first.id))) return;
+  if (first && !(await fillTab(tab, ["login"], first.id, fill))) return;
   try {
     await chrome.action.openPopup();
   } catch {

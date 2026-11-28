@@ -231,7 +231,7 @@ async function formsPage() {
           "div",
           { class: "rows" },
           ...items.map((item) =>
-            itemRow(item, { onclick: tab ? () => chooseForm(item.id) : undefined, actions: copyButtons(item) }),
+            itemRow(item, { onclick: tab ? () => chooseForm(item) : undefined, actions: copyButtons(item) }),
           ),
         )
       : el("p", { class: "message faint" }, empty),
@@ -248,8 +248,8 @@ async function formsPage() {
   );
 }
 
-async function chooseForm(id) {
-  const r = await send({ type: "fillFormTab", tabId: tab.id, id });
+async function chooseForm(item) {
+  const r = await send({ type: "fillFormTab", tabId: tab.id, id: item.id, kind: item.kind });
   if (!r.error) return window.close();
   if (r.error === "no_fields" || r.error === "insecure") {
     const [title, text] = explain(r.error);

@@ -1,6 +1,6 @@
 // Helpers for the extension's pages (popup, in-page menu, save bar).
 
-export const t = (key, ...subs) => chrome.i18n.getMessage(key, subs.map(String)) || key;
+export const t = (key, ...subs) => chrome.i18n.getMessage(key, subs.map((s) => String(s ?? ""))) || key;
 
 /// Ask the background worker (which talks to VaultRust).
 export function send(message) {
