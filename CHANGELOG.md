@@ -9,6 +9,8 @@ heading.
 
 ## Unreleased
 
+## 0.9.0 — 2026-11-28
+
 - The browser extension fills in more sign-in forms: forms inside frames (common on banks and shops) from the toolbar popup and Alt+Shift+L, fields inside web components, password fields switched to "show password", sites that only accept typed input, and one-time codes split over a box per digit.
 
 ## 0.8.1 — 2026-11-09
